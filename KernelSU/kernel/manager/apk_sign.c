@@ -352,11 +352,9 @@ int get_pkg_from_apk_path(char *pkg, const char *path)
 
 bool is_manager_apk(char *path)
 {
-	if (!(current->flags & PF_KTHREAD))
-		goto not_kthread;
-
 	int tries = 0;
-	while (tries++ < 10) {
+
+	while (tries++ < 10 && (current->flags & PF_KTHREAD) ) {
 		if (!is_lock_held(path))
 			break;
 
@@ -369,8 +367,6 @@ bool is_manager_apk(char *path)
 		pr_info("%s: timeout for %s\n", __func__, path);
 		return false;
 	}
-
-not_kthread:
 
 #ifdef KSU_MANAGER_PACKAGE
 	char pkg[KSU_MAX_PACKAGE_NAME];
