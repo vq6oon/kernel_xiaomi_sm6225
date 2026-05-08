@@ -1,9 +1,3 @@
-#ifdef CONFIG_KSU_TAMPER_SYSCALL_TABLE
-#define SUCOMPAT_HOOK_TYPE static __always_inline int
-#else
-#define SUCOMPAT_HOOK_TYPE int
-#endif
-
 #define SU_PATH "/system/bin/su"
 #define SH_PATH "/system/bin/sh"
 
@@ -78,7 +72,7 @@ static inline void ksu_sucompat_enable_branch() { } // no-op
 static inline void ksu_sucompat_disable_branch() { } // no-op
 #endif
 
-__attribute__((hot))
+__attribute__((hot, flatten))
 static __always_inline bool is_su_allowed(const void **ptr_to_check)
 {
 #ifndef CONFIG_KSU_TAMPER_SYSCALL_TABLE
@@ -94,7 +88,7 @@ static __always_inline bool is_su_allowed(const void **ptr_to_check)
 #endif
 
 	barrier();
-	if (likely(test_thread_flag(TIF_SECCOMP)))
+	if (likely(!!current->seccomp.mode))
 		return false;
 
 	// see seccomp check above
@@ -135,63 +129,22 @@ static __always_inline int ksu_sucompat_user_common(const char __user **filename
 				const bool escalate,
 				const uint8_t sym)
 {
-	uintptr_t buf;
 	const char su[] = SU_PATH;
+	char path[sizeof(su)];
 
-	// sugar prep
-	uintptr_t *su_p = (uintptr_t *)su;
-	uintptr_t __user *fn_p = (uintptr_t *)*(char **)filename_user;
-
-	// assert /system/bin/su\0 = 15 bytes.
-	BUILD_BUG_ON(sizeof(su) > 16); // compielr might to pad
-	BUILD_BUG_ON(sizeof(su) < 15);
-
-	/*
-	 * it seems this is actually the slowest part, we peek last word first to speed it up
-	 * NOTE: get_user rets EFAULT on err, so if we are copying a pointer
-	 * that goes to nothing, we also detect that and ret fast
-	 *
-	 * first read overreads, reading 8 bytes, "bin/su\0?" /  4 bytes, "su\0?" when we only need 7/3
-	 * but this is fine as we are guaranteed alignment, hardware provides trailing garbeg
-	 * if it is specially crafted and hits a page guard, we just get EFAULT anyway
-	 *
-	 * on 64-bit we do this in 2 word compare, 4 on 32-bit
-	 *
-	 * we can do some bitmasking 0xFFFFFF blah blah to do that tail compare (7 or 3 bytes), 
-	 * but hot damn I hate that shit, lets just have __builtin_memcmp do it for us
-	 *
-	 */
-
-#ifdef CONFIG_64BIT
-	if (get_user(buf, &fn_p[1]))
+	// it seems this is actually the slowest part
+	// so we peek last word first.
+	// NOTE: this forces uint64_t, 32 bit might be damned, but this is better than splitting to 4 usercopies.
+	if (ksu_copy_from_user_retry(path + sizeof(uint64_t), *filename_user + sizeof(uint64_t), sizeof(path) - sizeof(uint64_t)))
 		return 0;
 
-	if (likely(!!__builtin_memcmp(&buf, su + sizeof(uintptr_t), sizeof(su) - sizeof(uintptr_t) )))
-		return 0;
-#else
-	if (get_user(buf, &fn_p[3]))
+	if (likely(!!__builtin_memcmp(path + sizeof(uint64_t), su + sizeof(uint64_t), sizeof(su) - sizeof(uint64_t) )))
 		return 0;
 
-	if (likely(!!__builtin_memcmp(&buf, su +  (3 * sizeof(uintptr_t)), sizeof(su) - (3 * sizeof(uintptr_t)) )))
+	if (ksu_copy_from_user_retry(path, *filename_user, sizeof(uint64_t)))
 		return 0;
 
-	if (unlikely(get_user(buf, &fn_p[2])))
-		return 0;
-
-	if (buf != su_p[2])
-		return 0;
-
-	if (unlikely(get_user(buf, &fn_p[1])))
-		return 0;
-
-	if (unlikely(buf != su_p[1]))
-		return 0;
-#endif
-	// last word
-	if (unlikely(get_user(buf, &fn_p[0])))
-		return 0;
-
-	if (unlikely(buf != su_p[0]))
+	if (unlikely(*(uint64_t *)path != *(uint64_t *)su))
 		return 0;
 
 	write_sulog(sym);
@@ -224,7 +177,7 @@ no_escalate:
 }
 
 // sys_faccessat
-SUCOMPAT_HOOK_TYPE ksu_handle_faccessat(int *dfd, const char __user **filename_user, int *mode, int *__unused_flags)
+int ksu_handle_faccessat(int *dfd, const char __user **filename_user, int *mode, int *__unused_flags)
 {
 	if (!is_su_allowed((const void **)filename_user))
 		return 0;
@@ -233,7 +186,7 @@ SUCOMPAT_HOOK_TYPE ksu_handle_faccessat(int *dfd, const char __user **filename_u
 }
 
 // sys_newfstatat, sys_fstat64
-SUCOMPAT_HOOK_TYPE ksu_handle_stat(int *dfd, const char __user **filename_user, int *flags)
+int ksu_handle_stat(int *dfd, const char __user **filename_user, int *flags)
 {
 	if (!is_su_allowed((const void **)filename_user))
 		return 0;
@@ -242,8 +195,7 @@ SUCOMPAT_HOOK_TYPE ksu_handle_stat(int *dfd, const char __user **filename_user, 
 }
 
 // sys_execve, compat_sys_execve
-// NOTE: not offerred on manual hooks as do_execve is better
-static __always_inline int ksu_handle_execve_sucompat(int *fd, const char __user **filename_user, void *argv, void *envp, int *flags)
+static int ksu_handle_execve_sucompat(int *fd, const char __user **filename_user, void *argv, void *envp, int *flags)
 {
 	sys_execve_escape_ksud((void *)filename_user);
 
@@ -257,7 +209,6 @@ static __always_inline int ksu_handle_execve_sucompat(int *fd, const char __user
 	return ksu_sucompat_user_common(filename_user, "sys_execve", true, 'x');
 }
 
-#ifndef CONFIG_KSU_TAMPER_SYSCALL_TABLE
 static __always_inline int ksu_sucompat_kernel_common(void **filename_ptr, void *argv, void *envp, const char *function_name)
 {
 	kernel_execve_escape_ksud((void *)filename_ptr);
@@ -269,19 +220,16 @@ static __always_inline int ksu_sucompat_kernel_common(void **filename_ptr, void 
 	if (!is_su_allowed((const void **)filename_ptr))
 		return 0;
 
-	// it seems this is actually the slowest part, we peek last word first to speed it up
-	// sugar prep
 	const char su[] = SU_PATH;
+
 	uintptr_t *su_p = (uintptr_t *)su;
 	uintptr_t *fn_p = (uintptr_t *)*(char **)filename_ptr;
 
-	// assert /system/bin/su\0 = 15 bytes.
-	BUILD_BUG_ON(sizeof(su) > 16); // compielr might to pad
-	BUILD_BUG_ON(sizeof(su) < 15);
-
-	// getname_flags pads this so nothing to worry about, dereference with confidence!
+	// it seems this is actually the slowest part
+	// so we peek last word first.
+	// getname_flags pads this so nothing to worry about
 #ifdef CONFIG_64BIT
-	if (likely(!!__builtin_memcmp(&fn_p[1], &su_p[1], sizeof(su) - sizeof(uintptr_t) )))
+	if (likely(!!__builtin_memcmp(*filename_ptr + sizeof(uintptr_t), su + sizeof(uintptr_t), sizeof(su) - sizeof(uintptr_t) )))
 		return 0;
 #else
 	if (likely(!!__builtin_memcmp(&fn_p[3], &su_p[3], sizeof(su) - (3 * sizeof(uintptr_t)) )))
@@ -294,7 +242,7 @@ static __always_inline int ksu_sucompat_kernel_common(void **filename_ptr, void 
 		return 0;
 #endif
 
-	if (unlikely(fn_p[0] != su_p[0]))
+	if (fn_p[0] != su_p[0])
 		return 0;
 
 	// we only handle execve here after removing vfs_statx hook for >= 6.1
@@ -339,7 +287,6 @@ int ksu_legacy_execve_sucompat(const char **filename_ptr, void *argv, void *envp
 	return ksu_sucompat_kernel_common((void **)filename_ptr, argv, envp, "do_execve_common");
 }
 #endif
-#endif // CONFIG_KSU_TAMPER_SYSCALL_TABLE
 
 #ifdef CONFIG_KSU_TAMPER_SYSCALL_TABLE
 static void syscall_table_sucompat_enable();
